@@ -7,7 +7,16 @@ const { networkInterfaces } = require('node:os');
 const { join } = require('node:path');
 
 const MAX_PLAYERS = 5;
+const MAX_CUSTOM_PEOPLE = 30;
 const RECONNECT_MS = 90_000;
+const BUBBLE_MS = 5000;
+const botSeats = [
+  { gender: 0, hair: 1, question: '제 이름은 두 글자인가요?' },
+  { gender: 1, hair: 1, question: '제 이름은 세 글자인가요?' },
+  { gender: 1, hair: 0, question: '제 이름은 네 글자인가요?' },
+  { gender: 0, hair: 5, question: '제 이름은 다섯 글자인가요?' },
+];
+const koreanCounts = { 한: 1, 두: 2, 세: 3, 네: 4, 다섯: 5, 여섯: 6, 일곱: 7, 여덟: 8, 아홉: 9, 열: 10 };
 const rooms = new Map();
 const sessions = new Map();
 const people = [
@@ -20,6 +29,7 @@ const people = [
   '세종대왕|세종|이도', '이순신|충무공', '장영실', '유관순', '안중근', '신사임당',
   '알베르트 아인슈타인|아인슈타인|Albert Einstein', '찰리 채플린|채플린|Charlie Chaplin',
   '마이클 잭슨|Michael Jackson', '테일러 스위프트|Taylor Swift', '스티브 잡스|Steve Jobs',
+  '일론 머스크|엘론 머스크|Elon Musk', '이재용|Lee Jae-yong|Jay Y. Lee',
 ].map(entry => entry.split('|'));
 
 function fail(status, message) {
@@ -41,12 +51,20 @@ function validateAvatar(avatar) {
 }
 
 function view(room, viewer) {
+  const now = Date.now();
   return {
     code: room.code, phase: room.phase, host: room.host, you: viewer.id,
-    turn: room.turn, winner: room.winner, question: room.question, log: room.log,
+    turn: room.turn, winner: room.winner, log: room.log,
+    test: room.test,
+    ...(room.phase === 'lobby' && viewer.id === room.host && {
+      customPeople: room.customPeople.map(([name]) => name),
+      customPeopleLimit: MAX_CUSTOM_PEOPLE,
+    }),
     players: room.players.map(player => ({
-      id: player.id, name: player.name, avatar: player.avatar, online: Boolean(player.stream),
+      id: player.id, name: player.name, avatar: player.avatar, online: Boolean(player.bot || player.stream), bot: Boolean(player.bot),
       identity: room.phase === 'playing' && player === viewer ? '?' : player.identity?.[0] ?? null,
+      bubbles: (player.bubbles ?? []).filter(bubble => bubble.expiresAt > now)
+        .map(({ id, message, expiresAt }) => ({ id, message, remainingMs: expiresAt - now })),
     })),
   };
 }
@@ -62,17 +80,42 @@ function closeStream(stream, message) {
 }
 
 function log(room, kind, name, message) {
-  room.log.push({ kind, name, message });
+  const id = (room.log.at(-1)?.id ?? 0) + 1;
+  room.log.push({ id, kind, name, message });
   if (room.log.length > 60) room.log.shift();
+  return id;
+}
+
+function speak(room, player, message) {
+  const id = log(room, 'chat', player.name, message);
+  player.bubbles = [...(player.bubbles ?? []).slice(-1), { id, message, expiresAt: Date.now() + BUBBLE_MS }];
+}
+
+function replyAsBots(room, asker, text) {
+  if (!room.test || room.phase !== 'playing') return;
+  const name = normalize(asker.identity[0]);
+  const length = text.match(/이름[은이]\s*(\d{1,2}|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\s*글자\s*(?:인가요|인가|야|예요|이에요|[?？]|$)/u);
+  const letter = text.match(/이름에\s*['"“‘]?([가-힣a-z0-9])['"”’]?\s*(?:[이가]|라는 글자가)?\s*(?:들어가|있)/iu);
+  if (!length && !letter) return;
+  const matches = length ? [...name].length === (koreanCounts[length[1]] ?? Number(length[1]))
+    : name.includes(normalize(letter[1]));
+  for (const bot of room.players) {
+    if (!bot.bot || bot === asker) continue;
+    speak(room, bot, matches ? '네' : '아니요');
+  }
 }
 
 function advance(room, index) {
-  room.turn = room.players[(index + 1) % room.players.length].id;
-  room.question = null;
+  const next = room.players[(index + 1) % room.players.length];
+  room.turn = next.id;
+  if (next.bot) {
+    speak(room, next, next.botQuestion);
+    replyAsBots(room, next, next.botQuestion);
+  }
 }
 
 function reset(room) {
-  Object.assign(room, { phase: 'lobby', turn: null, winner: null, question: null, log: [] });
+  Object.assign(room, { phase: 'lobby', turn: null, winner: null });
   for (const player of room.players) player.identity = null;
 }
 
@@ -84,7 +127,7 @@ function leave(room, player) {
   sessions.delete(player.token);
   closeStream(player.stream, '방 연결이 종료되었어요.');
   player.stream = null;
-  if (room.players.length === 0) {
+  if (room.test || room.players.length === 0) {
     rooms.delete(room.code);
     return;
   }
@@ -110,23 +153,24 @@ function authenticate(token) {
   return session;
 }
 
-function enter(body, creating) {
+function enter(body, mode) {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (!name || name.length > 12 || /[\p{C}]/u.test(name)) fail(400, '닉네임은 1~12글자로 입력해 주세요.');
   const avatar = validateAvatar(body.avatar);
   let room;
-  if (creating) {
+  if (mode !== 'join') {
     let code;
     do {
       code = String(randomInt(10000, 100000));
     } while (rooms.has(code));
-    room = { code, players: [], host: null };
+    room = { code, players: [], host: null, customPeople: [], log: [], test: mode === 'create-test' };
     reset(room);
     rooms.set(code, room);
   } else {
     if (typeof body.code !== 'string' || !/^\d{5}$/.test(body.code)) fail(400, '숫자 5자리 방 코드를 입력해 주세요.');
     room = rooms.get(body.code);
     if (!room) fail(404, '이 코드에 해당하는 방이 없어요.');
+    if (room.test) fail(409, '테스트방은 혼자서 이용할 수 있어요.');
     if (room.phase !== 'lobby') fail(409, '이미 게임이 시작된 방이에요.');
     if (room.players.length >= MAX_PLAYERS) fail(409, '방이 가득 찼어요. 최대 5명까지 입장할 수 있어요.');
     if (room.players.some(player => player.name === name)) fail(409, '같은 닉네임이 있어요. 다른 이름을 입력해 주세요.');
@@ -134,6 +178,16 @@ function enter(body, creating) {
   const player = { id: randomUUID(), token: randomUUID(), name, avatar, identity: null, stream: null };
   room.players.push(player);
   room.host ??= player.id;
+  if (room.test) {
+    for (const [index, { gender, hair, question }] of botSeats.entries()) {
+      const botName = 'NPC ' + (index + 1);
+      room.players.push({
+        id: randomUUID(), name: name === botName ? '연습 ' + botName : botName,
+        avatar: { gender, hair, face: 0, outfit: 0, skin: 0, color: 0 },
+        identity: null, bot: true, botQuestion: question,
+      });
+    }
+  }
   sessions.set(player.token, { room, player });
   scheduleExpiry(room, player);
   log(room, 'system', '', name + ' 님이 입장했어요.');
@@ -147,7 +201,23 @@ function action(room, player, body) {
     leave(room, player);
     return {};
   }
-  if (type === 'start' || type === 'reset') {
+  if (type === 'chat') {
+    const message = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!message || message.length > 120) fail(400, '메시지를 1~120글자로 입력해 주세요.');
+    speak(room, player, message);
+    replyAsBots(room, player, message);
+  } else if (type === 'add-person') {
+    if (room.host !== player.id) fail(403, '방장만 인물을 추가할 수 있어요.');
+    if (room.phase !== 'lobby') fail(409, '대기실에서만 인물을 추가할 수 있어요.');
+    const name = typeof body.text === 'string' ? body.text.trim() : '';
+    const key = normalize(name);
+    if (!key || name.length > 40 || /[\p{C}]/u.test(name)) fail(400, '인물 이름을 1~40글자로 입력해 주세요.');
+    if (room.customPeople.length >= MAX_CUSTOM_PEOPLE) fail(409, '인물은 방마다 최대 30명까지 추가할 수 있어요.');
+    if ([...people, ...room.customPeople].some(aliases => aliases.some(alias => normalize(alias) === key))) {
+      fail(409, '이미 후보에 있는 이름이에요.');
+    }
+    room.customPeople.push([name]);
+  } else if (type === 'start' || type === 'reset') {
     if (room.host !== player.id) fail(403, '방장만 할 수 있어요.');
     if (type === 'reset') {
       if (room.phase !== 'finished') fail(409, '이번 게임이 끝나면 다시 시작할 수 있어요.');
@@ -155,9 +225,19 @@ function action(room, player, body) {
     } else {
       if (room.phase !== 'lobby') fail(409, '이미 게임이 시작됐어요.');
       if (room.players.length < 2) fail(409, '2명 이상 모이면 시작할 수 있어요.');
-      if (room.players.some(member => !member.stream)) fail(409, '연결 중인 플레이어를 기다려 주세요.');
-      const deck = [...people];
-      for (const member of room.players) member.identity = deck.splice(randomInt(deck.length), 1)[0];
+      if (room.players.some(member => !member.bot && !member.stream)) fail(409, '연결 중인 플레이어를 기다려 주세요.');
+      const deck = [
+        ...people.map(identity => ({ identity, weight: 1 })),
+        ...room.customPeople.map(identity => ({ identity, weight: 3 })),
+      ];
+      for (const member of room.players) {
+        let ticket = randomInt(deck.reduce((total, entry) => total + entry.weight, 0));
+        const index = deck.findIndex(entry => {
+          ticket -= entry.weight;
+          return ticket < 0;
+        });
+        member.identity = deck.splice(index, 1)[0].identity;
+      }
       room.phase = 'playing';
       room.turn = room.players[0].id;
       log(room, 'system', '', '게임 시작! 다른 사람의 이름표를 확인해 보세요.');
@@ -166,22 +246,6 @@ function action(room, player, body) {
     if (room.phase !== 'playing') fail(409, '게임이 진행 중일 때 사용할 수 있어요.');
     const isTurn = room.turn === player.id;
     switch (type) {
-      case 'question': {
-        if (!isTurn || room.question) fail(409, '내 차례에 질문을 한 번 보낼 수 있어요.');
-        const message = typeof body.text === 'string' ? body.text.trim() : '';
-        if (!message || message.length > 120) fail(400, '질문을 1~120글자로 입력해 주세요.');
-        room.question = { text: message, replies: {} };
-        log(room, 'question', player.name, message);
-        break;
-      }
-      case 'reply': {
-        if (isTurn || !room.question) fail(409, '다른 사람이 질문을 보내면 답할 수 있어요.');
-        if (!['네', '아니요', '모르겠어요'].includes(body.text)) fail(400, '답변 버튼을 골라 주세요.');
-        if (room.question.replies[player.id]) fail(409, '이미 이 질문에 답했어요.');
-        room.question.replies[player.id] = body.text;
-        log(room, 'reply', player.name, body.text);
-        break;
-      }
       case 'pass': {
         const current = room.players.find(member => member.id === room.turn);
         if (!isTurn && (room.host !== player.id || current.stream)) fail(409, '현재 질문 차례가 아니에요.');
@@ -195,7 +259,6 @@ function action(room, player, body) {
         if (!player.identity.some(alias => normalize(alias) === normalize(guess))) return { correct: false };
         room.phase = 'finished';
         room.turn = null;
-        room.question = null;
         room.winner = { id: player.id, name: player.name, identity: player.identity[0] };
         log(room, 'system', '', player.name + ' 님이 정답을 맞혔어요!');
         push(room);
@@ -262,14 +325,14 @@ const server = http.createServer(async (req, res) => {
         push(room);
       });
       push(room);
-    } else if (req.method === 'POST' && ['/api/create', '/api/join', '/api/action'].includes(url.pathname)) {
+    } else if (req.method === 'POST' && ['/api/create', '/api/create-test', '/api/join', '/api/action'].includes(url.pathname)) {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') fail(415, 'JSON 요청이 필요해요.');
       const body = await readBody(req);
       if (url.pathname === '/api/action') {
         const { room, player } = authenticate(req.headers.authorization?.replace(/^Bearer /, ''));
         json(res, 200, action(room, player, body));
       } else {
-        json(res, 200, enter(body, url.pathname === '/api/create'));
+        json(res, 200, enter(body, url.pathname.slice('/api/'.length)));
       }
     } else {
       fail(404, '페이지를 찾을 수 없어요.');

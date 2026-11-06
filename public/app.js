@@ -1,10 +1,10 @@
-import { avatarOptions, defaultAvatar, pixel } from './pixel.js';
+import { avatarPresets, findPreset, pixel } from './pixel.js';
 
 const app = document.querySelector('#app');
 const toast = document.querySelector('#toast');
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const profileKey = 'yanggame-profile';
 const sessionKey = 'yanggame-seat';
-const categories = { gender: '성별', hair: '머리 스타일', face: '얼굴', outfit: '옷', skin: '피부색', color: '머리색' };
 const icons = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>',
@@ -12,7 +12,6 @@ const icons = {
   arrow: '<path d="m10 5-7 7 7 7M3 12h18"/>',
   right: '<path d="m14 5 7 7-7 7M21 12H3"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/>',
-  dice: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 8h.01M16 8h.01M12 12h.01M8 16h.01M16 16h.01"/>',
 };
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -20,10 +19,7 @@ const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': 
 function loadProfile() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(profileKey)); } catch { /* use defaults */ }
-  const avatar = { ...defaultAvatar };
-  for (const [key, options] of Object.entries(avatarOptions)) {
-    if (Number.isInteger(saved?.avatar?.[key]) && options[saved.avatar[key]]) avatar[key] = saved.avatar[key];
-  }
+  const { avatar } = findPreset(saved?.avatar);
   return { avatar, name: typeof saved?.name === 'string' ? saved.name.slice(0, 12) : '' };
 }
 
@@ -38,6 +34,10 @@ let editing = null;
 let toastTimer;
 let composing = false;
 let renderPending = false;
+let renderedScreen;
+let screenAnimation;
+let stateReceivedAt = 0;
+let bubbleTimer;
 
 function notice(message) {
   toast.textContent = message;
@@ -52,7 +52,7 @@ function saveProfile() {
 
 function go(next) {
   page = next;
-  if (next === 'avatar') editing = { ...profile.avatar };
+  if (next === 'avatar') editing = findPreset(profile.avatar);
   render();
   window.scrollTo(0, 0);
   app.querySelector('h1')?.focus({ preventScroll: true });
@@ -78,20 +78,33 @@ function clearSeat(message) {
   if (message) notice(message);
 }
 
+function enterRoom(entered) {
+  token = entered.token;
+  sessionStorage.setItem(sessionKey, token);
+  state = entered.state;
+  stateReceivedAt = performance.now();
+  go('room');
+  connect();
+}
+
 function connect() {
   const stream = new EventSource('/api/events?token=' + encodeURIComponent(token));
   connection?.close();
   connection = stream;
   stream.onmessage = event => {
     if (connection !== stream) return;
-    const previous = state?.phase;
+    const previousPhase = state?.phase;
     state = JSON.parse(event.data);
+    stateReceivedAt = performance.now();
     connected = true;
     if (page !== 'room') go('room');
-    else if (previous !== state.phase) {
-      app.querySelectorAll('#question-input, #guess-input').forEach(input => { input.value = ''; });
+    else {
+      if (previousPhase !== state.phase) {
+        const guess = app.querySelector('#guess-input');
+        if (guess) guess.value = '';
+      }
       render();
-    } else render();
+    }
   };
   stream.addEventListener('closed', event => {
     if (connection === stream) clearSeat(JSON.parse(event.data));
@@ -108,7 +121,7 @@ function home() {
   const cards = [
     ['create', 'plus', '방 만들기', '5자리 코드를 발급받고 친구를 초대해요.'],
     ['join', 'search', '방 찾기', '친구가 알려준 코드로 테이블에 앉아요.'],
-    ['avatar', 'person', '캐릭터 선택', '나만의 픽셀 캐릭터를 꾸며요.'],
+    ['avatar', 'person', '캐릭터 선택', '픽셀 캐릭터 9종 중 하나를 골라요.'],
   ];
   return `<section class="hero">
     <div class="hero-copy"><div class="eyebrow"><span>◆</span> 이름표 추리 게임</div>
@@ -121,9 +134,9 @@ function home() {
       <span class="spark s1">✦</span><span class="spark s2">✦</span><span class="spark s3">+</span>
       <div class="art-stage">
         <div class="art-table"></div>
-        <div class="art-character left"><b>힌트!</b>${pixel({ ...defaultAvatar, hair: 4, color: 3, outfit: 1, face: 2 })}</div>
+        <div class="art-character left"><b>힌트!</b>${pixel(avatarPresets[4].avatar)}</div>
         <div class="art-character middle"><b>?</b>${pixel(profile.avatar)}</div>
-        <div class="art-character right"><b>누구?</b>${pixel({ ...defaultAvatar, gender: 1, hair: 2, color: 4, skin: 2, outfit: 2, face: 1 })}</div>
+        <div class="art-character right"><b>누구?</b>${pixel(avatarPresets[5].avatar)}</div>
       </div>
       <div class="art-dots">▪ ▪ ▪ ▪ ▪</div>
     </div>
@@ -134,6 +147,7 @@ function home() {
       <span class="menu-title">${title} ${icon('right')}</span>
       <span class="menu-hint">${hint}</span>
     </button>`).join('')}</section>
+  <button class="secondary test-room-button" data-test-room type="button">테스트방 만들기</button>
   <section class="rules" aria-label="게임 방법">
     <h2>게임 방법</h2>
     <div><b>01</b><span>다른 사람의 이름표를 확인해요.</span></div>
@@ -163,18 +177,13 @@ function entrance() {
 function avatarPage() {
   return `<section class="panel avatar-page">
     <button class="back" data-page="home" type="button">${icon('arrow')} 홈</button>
-    <div class="eyebrow"><span>◆</span> CHARACTER STUDIO</div>
     <h1 tabindex="-1">캐릭터 선택</h1>
-    <div class="studio">
-      <div class="studio-preview"><span class="art-label">◆ LIVE PREVIEW</span><div class="studio-sprite">${pixel(editing)}</div><div class="pedestal"></div>
-        <button class="secondary" type="button" data-random>${icon('dice')} 랜덤 꾸미기</button>
-      </div>
-      <div class="studio-options">
-      ${Object.entries(avatarOptions).map(([key, options]) => `<fieldset><legend>${categories[key]}</legend><div class="choices">${options.map((label, index) =>
-        `<button class="choice" data-option="${key}" data-value="${index}" type="button" aria-pressed="${editing[key] === index}">${label}</button>`).join('')}</div></fieldset>`).join('')}
-      <button class="primary" data-save type="button">이 캐릭터로 저장 ${icon('right')}</button>
-      </div>
+    <div class="avatar-grid" role="group" aria-label="픽셀 캐릭터 9종">
+      ${avatarPresets.map((preset, index) => `<button class="avatar-card" data-preset="${index}" type="button" aria-label="캐릭터 ${index + 1}" aria-pressed="${editing === preset}">
+        <span class="avatar-portrait">${pixel(preset.avatar)}</span>
+      </button>`).join('')}
     </div>
+    <div class="avatar-actions"><button class="primary" data-save type="button">이 캐릭터로 저장 ${icon('right')}</button></div>
   </section>`;
 }
 
@@ -185,10 +194,20 @@ function table() {
   const layout = (inLobby ? [[], [1], [1, 3], [0, 1, 3], [0, 1, 3, 4]] : [[], [2], [1, 3], [1, 2, 3], [0, 1, 3, 4]])[other.length];
   const seats = Array(5).fill(null);
   for (let i = 0; i < other.length; i++) seats[layout[i]] = other[i];
+  const now = performance.now();
   // The front seat always belongs to the current viewer.
-  const seat = (player, spot) => `<div class="seat seat-${spot} ${player?.id === state.turn ? 'active' : ''} ${player && !player.online ? 'offline' : ''}">
-    ${player ? `<span class="seat-tag ${player.identity === '?' ? 'secret' : ''}">${escape(player.identity || (player.id === state.host ? '방장' : '착석'))}</span>
+  const seat = (player, spot) => {
+    const bubbles = (player?.bubbles ?? []).filter(bubble => stateReceivedAt + bubble.remainingMs > now);
+    return `<div class="seat seat-${spot} ${player?.id === state.turn ? 'active' : ''} ${player && !player.online ? 'offline' : ''}">
+    ${player ? `${bubbles.length ? `<div class="seat-speech">
+      ${bubbles.map(bubble => `<div class="speech-message" data-bubble-id="${bubble.id}" data-bubble-end="${stateReceivedAt + bubble.remainingMs}" title="${escape(bubble.message)}">
+        <span>${escape(bubble.message)}</span>
+      </div>`).join('')}
+    </div>` : ''}
+    ${player.id === state.turn ? `<span class="seat-turn">${player.id === state.you ? '내 차례' : '질문 차례'}</span>` : ''}
+    <span class="seat-tag ${player.identity === '?' ? 'secret' : ''}">${escape(player.identity || (player.id === state.host ? '방장' : '착석'))}</span>
     <div class="sprite">${pixel(player.avatar, spot === 'self' ? 'back' : ['right', 'right', 'front', 'left', 'left'][spot])}</div><span class="seat-name">${escape(player.name)}${player.id === state.you ? ' · 나' : ''}</span>` : '<div class="empty-chair" aria-label="빈자리"></div>'}</div>`;
+  };
   // There are four guest seats. The center mark is used only in a 1v1 layout.
   return `<div class="table-scene" aria-label="게임 테이블">
     <span class="scene-tag"><i></i> ${state.players.length} / 5 착석</span>
@@ -205,36 +224,73 @@ function room() {
   const current = state.players.find(player => player.id === state.turn);
   const isTurn = state.turn === state.you;
   const disabled = connected ? '' : 'disabled';
-  const reply = state.question?.replies[state.you];
   const order = current ? [...state.players.slice(state.players.indexOf(current)), ...state.players.slice(0, state.players.indexOf(current))] : state.players;
   return `<section class="room-head">
     <div><div class="eyebrow"><span>◆</span> ${playing ? 'ROUND IN PROGRESS' : state.winner ? 'ROUND COMPLETE' : 'WAITING ROOM'}</div><h1 tabindex="-1">${playing ? '추리 테이블' : state.winner ? '게임 결과' : '대기실'}</h1></div>
-    <div class="room-buttons"><button class="secondary code-button" data-copy type="button" aria-label="방 코드 ${state.code} 복사"><span>방 코드</span><strong>${state.code}</strong>${icon('copy')}</button><button class="secondary" data-leave type="button">나가기</button></div>
+    <div class="room-buttons">
+      ${state.test ? '<span class="status-chip test-room-tag">테스트방 · NPC 4명</span>' : `<button class="secondary code-button" data-copy type="button" aria-label="방 코드 ${state.code} 복사"><span>방 코드</span><strong>${state.code}</strong>${icon('copy')}</button>`}
+      <button class="secondary" data-leave type="button">나가기</button>
+    </div>
   </section>
   ${connected ? '' : '<p class="reconnect" role="status">연결을 복구하고 있어요…</p>'}
   <div class="room-grid">
     <aside class="panel order"><h2>${playing ? '질문 순서' : '플레이어'}</h2><ol>${order.map((player, index) => `<li class="${playing && index === 0 ? 'current' : ''}"><span class="order-number">${index + 1}</span><span class="order-name">${escape(player.name)}${player.id === state.you ? ' · 나' : ''}<small>${!player.online ? '연결 복구 중' : playing && index === 0 ? '질문 차례' : player.id === state.host ? '방장' : '참가자'}</small></span></li>`).join('')}</ol>
-      <p>${playing ? '현재 차례가 맨 위에 표시돼요.' : '친구들과 코드를 공유하세요.'}</p>
+      <p>${playing ? '현재 차례가 맨 위에 표시돼요.' : state.test ? 'NPC와 혼자 연습할 수 있어요.' : '친구들과 코드를 공유하세요.'}</p>
     </aside>
     <div class="room-main">
       ${table()}
+      <section class="panel chat">
+        <h2>채팅</h2>
+        <ul class="chat-log" aria-label="채팅 기록">${state.log.map(entry => `<li class="${entry.kind}" data-log-id="${entry.id}">
+          ${entry.name ? `<b>${escape(entry.name)}</b><span>${escape(entry.message)}</span>` : escape(entry.message)}
+        </li>`).join('')}</ul>
+        <form id="chat-form" class="inline-form">
+          <label class="sr-only" for="chat-input">채팅 메시지</label>
+          <input id="chat-input" name="text" maxlength="120" required placeholder="메시지를 입력하세요" ${disabled}>
+          <button class="secondary" ${disabled}>보내기</button>
+        </form>
+      </section>
       ${state.winner ? `<section class="panel room-controls win"><div class="eyebrow">◆ 정답!</div><h2>${escape(state.winner.name)} 님 승리</h2><p>정답 인물 · <b>${escape(state.winner.identity)}</b><br>이제 모두의 이름표를 볼 수 있어요.</p>
         ${host ? `<button class="primary" data-action="reset" type="button" ${disabled}>다음 판 준비하기 ${icon('right')}</button>` : '<p>방장이 다음 판을 준비할 수 있어요.</p>'}
       </section>` : playing ? `<section class="panel room-controls">
-        <div class="control-title"><h2>${isTurn ? '내 질문 차례' : escape(current?.name) + ' 님의 질문 차례'}</h2><span class="status-chip">시간 제한 없음</span></div>
-        ${state.question ? `<blockquote>${escape(state.question.text)}</blockquote>` : ''}
-        ${isTurn && !state.question ? `<form id="question-form" class="inline-form"><label class="sr-only" for="question-input">질문</label><input id="question-input" name="text" maxlength="120" required placeholder="예) 저는 운동선수인가요?"><button class="secondary" ${disabled}>질문 보내기</button></form>` : ''}
-        ${!isTurn && state.question ? reply ? `<p class="muted">내 답변 · ${escape(reply)}</p>` : `<div class="reply-buttons">${['네', '아니요', '모르겠어요'].map(answer => `<button class="secondary" data-action="reply" data-answer="${answer}" type="button" ${disabled}>${answer}</button>`).join('')}</div>` : ''}
-        ${isTurn || (host && !current?.online) ? `<button class="pass" data-action="pass" type="button" ${disabled}>다음 차례로 ${icon('right')}</button>` : ''}
         <form id="guess-form" class="inline-form guess"><label for="guess-input">정답 맞히기 <small>언제든 도전할 수 있어요</small></label><input id="guess-input" name="text" maxlength="40" required placeholder="내 인물의 이름을 입력하세요"><button class="primary" ${disabled}>정답 제출</button></form>
+        ${isTurn || (host && (!current?.online || current.bot)) ? `<button class="pass" data-action="pass" type="button" ${disabled}>다음 차례로 ${icon('right')}</button>` : ''}
       </section>` : `<section class="panel room-controls">
         <h2>${state.players.length < 2 ? '친구를 기다리고 있어요' : '게임을 시작할 준비가 됐어요'}</h2>
-        <p>${host ? '2~5명이 모두 연결되면 게임을 시작할 수 있어요.' : '방장이 시작 버튼을 누르면 이름표가 공개돼요.'}</p>
+        <p>${state.test ? 'NPC는 이름의 글자 수나 특정 글자가 들어가는지에 답해요.' : host ? '2~5명이 모두 연결되면 게임을 시작할 수 있어요.' : '방장이 시작 버튼을 누르면 이름표가 공개돼요.'}</p>
         ${host ? `<button class="primary" data-action="start" type="button" ${!connected || state.players.length < 2 || state.players.some(player => !player.online) ? 'disabled' : ''}>게임 시작 ${icon('right')}</button>` : ''}
       </section>`}
-      ${state.log.length ? `<section class="panel log"><h2>테이블 기록</h2><ul>${state.log.map(entry => `<li class="${entry.kind}">${entry.name ? `<b>${escape(entry.name)}</b><span>${entry.kind === 'question' ? '질문' : '답변'}</span>` : ''}${escape(entry.message)}</li>`).join('')}</ul></section>` : ''}
+      ${host && state.phase === 'lobby' && state.customPeople ? `<section class="panel room-controls">
+        <div class="control-title"><h2>인물 추가</h2><span class="status-chip">${state.customPeople.length} / ${state.customPeopleLimit}</span></div>
+        <p>추가한 이름은 이 방의 기본 인물과 함께 추첨돼요.</p>
+        <form id="add-person-form" class="inline-form">
+          <label class="sr-only" for="add-person-input">추가할 인물 이름</label>
+          <input id="add-person-input" name="text" maxlength="40" required placeholder="추가할 인물 이름" ${disabled}>
+          <button class="secondary" ${!connected || state.customPeople.length >= state.customPeopleLimit ? 'disabled' : ''}>추가</button>
+        </form>
+        ${state.customPeople.length ? `<ul class="custom-people" aria-label="추가한 인물">${state.customPeople.map(name => `<li>${escape(name)}</li>`).join('')}</ul>` : ''}
+      </section>` : ''}
     </div>
   </div>`;
+}
+
+function appear(element) {
+  return element.animate([
+    { opacity: 0.35, transform: 'translateY(3px)' },
+    { opacity: 1, transform: 'translateY(0)' },
+  ], { duration: 100, easing: 'ease-out' });
+}
+
+function expireBubbles() {
+  clearTimeout(bubbleTimer);
+  const now = performance.now();
+  let next = Infinity;
+  for (const bubble of app.querySelectorAll('[data-bubble-end]')) {
+    const deadline = Number(bubble.dataset.bubbleEnd);
+    if (deadline <= now) bubble.remove();
+    else next = Math.min(next, deadline);
+  }
+  if (Number.isFinite(next)) bubbleTimer = setTimeout(expireBubbles, Math.ceil(next - now));
 }
 
 function render() {
@@ -244,8 +300,12 @@ function render() {
   const inputId = active?.matches('input') ? active.id : null;
   const selection = inputId ? [active.selectionStart, active.selectionEnd] : null;
   const drafts = new Map([...app.querySelectorAll('input')].map(input => [input.id, input.value]));
-  const oldLog = app.querySelector('.log ul');
-  const logPosition = oldLog && oldLog.scrollHeight - oldLog.scrollTop - oldLog.clientHeight > 30 ? oldLog.scrollTop : null;
+  const oldLog = app.querySelector('.chat-log');
+  const oldLogTop = oldLog?.scrollTop ?? 0;
+  const oldLastId = Number(oldLog?.lastElementChild?.dataset.logId ?? 0);
+  const logPosition = oldLog && oldLog.scrollHeight - oldLogTop - oldLog.clientHeight > 30 ? oldLogTop : null;
+  const screen = page === 'room' ? page + ':' + state.phase : page;
+  const screenChanged = renderedScreen !== undefined && screen !== renderedScreen;
   app.innerHTML = page === 'home' ? home() : page === 'avatar' ? avatarPage() : page === 'room' ? room()
     : page === 'connecting' ? '<section class="panel entrance"><h1 tabindex="-1">방에 연결 중…</h1><button class="back" type="button" data-leave>홈으로 돌아가기</button></section>' : entrance();
   for (const [id, value] of drafts) {
@@ -254,8 +314,29 @@ function render() {
   }
   const input = inputId && document.getElementById(inputId);
   if (input) { input.focus({ preventScroll: true }); input.setSelectionRange(...selection); }
-  const newLog = app.querySelector('.log ul');
-  if (newLog) newLog.scrollTop = logPosition ?? newLog.scrollHeight;
+  if (screenChanged) {
+    screenAnimation?.cancel();
+    if (!reducedMotion.matches) screenAnimation = appear(app);
+  }
+  renderedScreen = screen;
+  expireBubbles();
+  const newLog = app.querySelector('.chat-log');
+  if (!newLog) return;
+  const newRows = oldLog && !screenChanged && !reducedMotion.matches
+    ? [...newLog.children].filter(row => Number(row.dataset.logId) > oldLastId)
+    : [];
+  for (const row of newRows) appear(row);
+  if (newRows.length) {
+    for (const bubble of app.querySelectorAll('[data-bubble-id]')) {
+      if (Number(bubble.dataset.bubbleId) > oldLastId) appear(bubble);
+    }
+  }
+  if (newRows.length && logPosition === null) {
+    newLog.scrollTop = oldLogTop;
+    newLog.scrollTo({ top: newLog.scrollHeight, behavior: 'smooth' });
+  } else {
+    newLog.scrollTop = logPosition ?? newLog.scrollHeight;
+  }
 }
 
 async function act(type, text) {
@@ -292,11 +373,7 @@ app.addEventListener('submit', async event => {
       const entered = await request(page, { name: fields.name, code: fields.code, avatar: profile.avatar });
       profile.name = fields.name.trim();
       saveProfile();
-      token = entered.token;
-      sessionStorage.setItem(sessionKey, token);
-      state = entered.state;
-      go('room');
-      connect();
+      enterRoom(entered);
     } catch (error) {
       const errorBox = document.getElementById('enter-error');
       if (errorBox) errorBox.textContent = error.status ? error.message : '서버에 연결할 수 없어요.';
@@ -305,7 +382,7 @@ app.addEventListener('submit', async event => {
       form.querySelector('button').disabled = false;
     }
   } else {
-    const type = form.id === 'question-form' ? 'question' : 'guess';
+    const type = form.id.replace(/-form$/, '');
     const result = await act(type, fields.text);
     if (result) {
       const input = document.getElementById(type + '-input');
@@ -327,16 +404,23 @@ app.addEventListener('click', async event => {
   if (!button || button.disabled || busy) return;
   const data = button.dataset;
   if (data.page) go(data.page);
-  else if (data.option) {
-    editing[data.option] = Number(data.value);
-    for (const choice of button.closest('fieldset').querySelectorAll('.choice')) choice.setAttribute('aria-pressed', String(choice === button));
-    app.querySelector('.studio-sprite').innerHTML = pixel(editing);
-  } else if ('random' in data) {
-    for (const [key, options] of Object.entries(avatarOptions)) editing[key] = Math.floor(Math.random() * options.length);
-    render();
-    app.querySelector('[data-random]').focus();
+  else if ('testRoom' in data) {
+    busy = true;
+    button.disabled = true;
+    try {
+      const entered = await request('create-test', { name: profile.name || '테스터', avatar: profile.avatar });
+      enterRoom(entered);
+    } catch (error) {
+      notice(error.status ? error.message : '서버에 연결할 수 없어요.');
+    } finally {
+      busy = false;
+      button.disabled = false;
+    }
+  } else if ('preset' in data) {
+    editing = avatarPresets[Number(data.preset)];
+    for (const card of app.querySelectorAll('[data-preset]')) card.setAttribute('aria-pressed', String(card === button));
   } else if ('save' in data) {
-    profile.avatar = editing;
+    profile.avatar = editing.avatar;
     saveProfile();
     go('home');
     notice('캐릭터를 저장했어요.');
@@ -348,7 +432,7 @@ app.addEventListener('click', async event => {
       window.prompt('방 코드를 복사해 주세요.', state.code);
     }
   } else if ('leave' in data) await exit();
-  else if (data.action) await act(data.action, data.answer);
+  else if (data.action) await act(data.action);
 });
 
 document.getElementById('home-brand').addEventListener('click', () => {
